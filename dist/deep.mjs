@@ -4899,7 +4899,7 @@ async function search(q, lat, lng, start, zoom) {
   const pb = `!4m12!1m3!1d3826.902183192154!2d${lng.toFixed(4)}!3d${lat.toFixed(4)}!2m3!1f0!2f0!3f0!3m2!1i600!2i800!4f${zoom.toFixed(1)}!7i20!8i${start}!10b1!12m22!1m3!18b1!30b1!34e1!2m3!5m1!6e2!20e3!4b0!10b1!12b1!13b1!16b1!17m1!3e1!20m3!5e2!6b1!14b1!46m1!1b0!96b1!19m4!2m3!1i360!2i120!4i8`;
   requests++;
   try {
-    const r = await fetch("https://maps.google.com/search?" + new URLSearchParams({ tbm: "map", authuser: "0", hl: "en", q, pb }), { signal: AbortSignal.timeout(2e4) });
+    const r = await fetch("https://maps.google.com/search?" + new URLSearchParams({ tbm: "map", authuser: "0", hl: "en", gl: "au", q, pb }), { signal: AbortSignal.timeout(2e4) });
     const t = await r.text();
     if (r.status !== 200) throw new Error(`HTTP ${r.status}`);
     const j = JSON.parse(t.slice(t.indexOf("\n") + 1));
