@@ -4864,8 +4864,8 @@ var SUPABASE_URL = "https://jephybyldjxflgovctov.supabase.co";
 var PUBLISHABLE_KEY = "sb_publishable_ioyHefO5w16G_bknnupnpA_we3iG3z2";
 var TOKEN = (process.env.SCRAPER_TOKEN ?? readFileSync(join(homedir(), ".config/bluepeek-lead-scraper/token"), "utf8")).trim();
 var MODE = process.argv[2];
-if (!["deep", "lookup", "target", "import"].includes(MODE)) {
-  console.error("usage: deep.ts lookup | deep | target <trades|all> <lat,lng> [km] | import <dir>");
+if (!["deep", "lookup", "details", "target", "import"].includes(MODE)) {
+  console.error("usage: deep.ts lookup | details | deep | target <trades|all> <lat,lng> [km] | import <dir>");
   process.exit(1);
 }
 var MAX_REQUESTS = Number(process.env.MAX_REQUESTS ?? 2e4);
@@ -4876,7 +4876,7 @@ var MAX_OFFSET = 220;
 var started = Date.now();
 var log = (...a) => console.log((/* @__PURE__ */ new Date()).toISOString(), ...a);
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function rpc(fn, args) {
+async function rpc(fn, args, tries = 6) {
   for (let attempt = 1; ; attempt++) {
     try {
       const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
@@ -4889,10 +4889,26 @@ async function rpc(fn, args) {
       if (!res.ok) throw new Error(`${fn} ${res.status}: ${text.slice(0, 300)}`);
       return text ? JSON.parse(text) : null;
     } catch (e) {
-      if (e instanceof Error && / 4\d\d: /.test(e.message) || attempt >= 6) throw e;
+      if (e instanceof Error && / 4\d\d: /.test(e.message) || attempt >= tries) throw e;
       await sleep(attempt * 1e4);
     }
   }
+}
+var DAYS = /* @__PURE__ */ new Set(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]);
+function details(b, site) {
+  const days = (Array.isArray(b[203]?.[0]) ? b[203][0] : []).filter((d) => DAYS.has(d?.[0]) && Array.isArray(d[3]));
+  const snippets = (Array.isArray(b[31]?.[1]) ? b[31][1] : []).filter((e) => typeof e?.[1] === "string").slice(0, 3).map((e) => ({ text: e[1].replace(/^"|"$/g, "").slice(0, 300), stars: typeof e[9] === "number" ? e[9] : null }));
+  const rating = b[4]?.[7], reviews = b[4]?.[8], logo = b[157];
+  return {
+    rating: rating >= 1 && rating <= 5 ? rating : null,
+    reviews: Number.isInteger(reviews) ? reviews : null,
+    hours: days.length ? Object.fromEntries(days.map((d) => [d[0], d[3].map((h) => String(h?.[0]).slice(0, 40))])) : null,
+    flagged: days.filter((d) => d[6]).map((d) => d[0]),
+    categories: (b[13] ?? []).filter((c) => typeof c === "string" && c !== "Service establishment").slice(0, 10),
+    snippets: snippets.length ? snippets : null,
+    logo: typeof logo === "string" && logo.startsWith("https://") ? logo.slice(0, 500) : null,
+    social: site && classifyWebsite(site) === "social" ? site.slice(0, 500) : null
+  };
 }
 var requests = 0;
 var refused = 0;
@@ -4925,7 +4941,8 @@ async function search(q, lat, lng, start, zoom) {
         addr: b[2] ?? [],
         town: b[183]?.[1]?.[3] ?? null,
         state: b[183]?.[1]?.[5] ?? null,
-        closed: JSON.stringify(b).includes("Permanently closed")
+        closed: JSON.stringify(b).includes("Permanently closed"),
+        more: details(b, site)
       });
     }
     return out;
@@ -5006,28 +5023,47 @@ function toRow(p, trade) {
   };
 }
 var seen = /* @__PURE__ */ new Set();
+var kept = { all: 0, rating: 0, hours: 0, snippets: 0, logo: 0 };
 var total = { results: 0, unique: 0, inserted: 0, observed: 0 };
-async function ingest(runId, places, trade, must = /* @__PURE__ */ new Set()) {
-  const rows = [];
+async function ingest(runId, places, trade, must = /* @__PURE__ */ new Set(), looked = []) {
+  const rows = [], extra = [];
   total.results += places.length;
   for (const p of places) {
     if (seen.has(p.fid)) continue;
     seen.add(p.fid);
     total.unique++;
     const row = toRow(p, trade);
-    if (row && (must.has(p.fid) || row.phone_is_mobile && row.website_kind !== "real" && !row.blocked)) rows.push(row);
+    if (row && (must.has(p.fid) || row.phone_is_mobile && row.website_kind !== "real" && !row.blocked)) {
+      rows.push(row);
+      if (row.website_kind !== "real" && !row.blocked) {
+        extra.push({ place_id: row.place_id, phone: row.phone_e164, name: row.business_name, ...p.more });
+        if (p.more.rating) kept.rating++;
+        if (p.more.hours) kept.hours++;
+        if (p.more.snippets) kept.snippets++;
+        if (p.more.logo) kept.logo++;
+        kept.all++;
+      }
+    }
   }
-  if (!rows.length) return 0;
+  if (!rows.length) {
+    if (looked.length) await rpc("scraper_details_save", { p_rows: [], p_looked: looked });
+    return 0;
+  }
   const res = await rpc("scraper_ingest", { p_run_id: runId, p_rows: rows });
   total.inserted += res.inserted;
   total.observed += res.observed;
+  if (extra.length || looked.length) await rpc("scraper_details_save", { p_rows: extra, p_looked: looked });
   return res.inserted;
 }
-async function lookups(runId) {
+async function lookups(runId, more) {
   const outcomes = {};
-  log(`${await rpc("scraper_lookup_seed", { p_limit: 5e3 })} leads queued because their check is about to expire`);
+  try {
+    log(`${await rpc(more ? "scraper_details_seed" : "scraper_lookup_seed", { p_limit: 5e3 }, 2)} leads queued ${more ? "because we hold no details" : "because their check is about to expire"}`);
+  } catch (e) {
+    log(`queueing skipped, working through what is already queued (${e})`);
+  }
   while (!spent()) {
-    const batch = await rpc("scraper_lookup_claim", { p_limit: Math.min(1e3, Math.max(1, MAX_REQUESTS - requests)) });
+    const batch = await rpc(more ? "scraper_details_claim" : "scraper_lookup_claim", { p_limit: Math.min(1e3, Math.max(1, MAX_REQUESTS - requests)) });
     if (!batch.length) {
       log("nothing left to look up");
       break;
@@ -5036,8 +5072,8 @@ async function lookups(runId) {
     await Promise.all(Array.from({ length: CONCURRENCY }, async () => {
       let buf = [], mine = [], must = /* @__PURE__ */ new Set();
       const flush = async () => {
-        if (buf.length) await ingest(runId, buf, null, must);
-        if (mine.length) await rpc("scraper_lookup_report", { p_run_id: runId, p_items: mine });
+        if (buf.length || mine.length) await ingest(runId, buf, null, must, mine.map((m) => m.place_id));
+        if (mine.length && !more) await rpc("scraper_lookup_report", { p_run_id: runId, p_items: mine });
         buf = [];
         mine = [];
         must = /* @__PURE__ */ new Set();
@@ -5059,7 +5095,7 @@ async function lookups(runId) {
       }
       await flush();
     }));
-    log(`lookups ${requests} ${JSON.stringify(outcomes)} | bonus new ${total.inserted}, refused ${refused}, ${((Date.now() - started) / 6e4).toFixed(1)} min`);
+    log(`lookups ${requests} ${JSON.stringify(outcomes)} | bonus new ${total.inserted}, refused ${refused}, ${((Date.now() - started) / 6e4).toFixed(1)} min | details ${JSON.stringify(kept)}`);
   }
 }
 var TRADES = "mechanic,mobile mechanic,smash repairs,car detailing,auto electrician,tyre shop,tiler,plumber,electrician,landscaper,house painter,carpenter,roofer,concreter,fencing contractor,cleaning service,lawn mowing,handyman,pest control,removalist,dog grooming,hairdresser,beauty salon,nail salon,builder,cafe,restaurant,takeaway,bakery,cake maker,caterer,food truck,gym,personal trainer,yoga studio,martial arts,massage,barber,tattoo,eyelash salon,makeup artist,day spa,car wash,towing service,window cleaning,pressure washing,carpet cleaning,air conditioning,solar installer,cabinet maker,flooring,plasterer,bricklayer,excavation,welder,tree service,dog trainer,photographer,upholsterer,spray tan,waxing salon,physiotherapist,podiatrist,locksmith,glazier,pool cleaning,demolition,waterproofing,rendering,kitchen renovation,bathroom renovation,gutter cleaning,paving,stonemason,motorcycle repair,caravan repair,truck repair,windscreen repair,pilates studio,boxing gym,computer repair,bookkeeper,signwriter,curtains and blinds,dry cleaner,pet sitter,dog boarding,earthmoving,scaffolding,insulation installer,garden maintenance,bond cleaning,pizza,kebab,coffee van".split(",");
@@ -5144,13 +5180,13 @@ async function main() {
       const trades = process.argv[3] === "all" ? TRADES : (process.argv[3] ?? "").split(",").map((t) => t.trim()).filter(Boolean);
       if (!trades.length || !(lat < -9 && lat > -45 && lng > 112 && lng < 155) || !(km > 0 && km <= 80)) throw new Error("need trades, an Australian lat,lng and a radius up to 80 km");
       await target(run_id, trades, lat, lng, km);
-    } else await (MODE === "deep" ? deep(run_id) : lookups(run_id));
+    } else await (MODE === "deep" ? deep(run_id) : lookups(run_id, MODE === "details"));
     if (blocked) status = "blocked";
   } catch (e) {
     status = "failed";
     log("ERROR", e);
   }
-  const note = `${MODE}; ${((Date.now() - started) / 6e4).toFixed(1)} min; ${total.unique} unique; ${total.inserted} new; skipped ${JSON.stringify(skips)}`;
+  const note = `${MODE}; ${((Date.now() - started) / 6e4).toFixed(1)} min; ${total.unique} unique; ${total.inserted} new; details ${JSON.stringify(kept)}; skipped ${JSON.stringify(skips)}`;
   await rpc("scraper_finish", { p_run_id: run_id, p_slices: [], p_status: status, p_errors: refused, p_note: note });
   log(`run ${run_id} ${status}: ${note}`);
   process.exitCode = status === "ok" ? 0 : 2;

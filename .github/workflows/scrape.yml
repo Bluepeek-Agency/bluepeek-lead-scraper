@@ -7,6 +7,9 @@ on:
       lookups:
         description: "Max direct lookups (0 = skip)"
         default: "4000"
+      details:
+        description: "Max detail lookups: rating, hours, services, logo (0 = skip)"
+        default: "20000"
       deep:
         description: "Max discovery searches (0 = skip)"
         default: "30000"
@@ -15,10 +18,11 @@ permissions: { contents: read }
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 170
     env:
       SCRAPER_TOKEN: ${{ secrets.SCRAPER_TOKEN }}
       LOOKUPS: ${{ inputs.lookups || '4000' }}
+      DETAILS: ${{ inputs.details || '20000' }}
       DEEP: ${{ inputs.deep || '30000' }}
       MAX_MINUTES: "50"
       CONCURRENCY: "8"
@@ -29,6 +33,9 @@ jobs:
       - name: Check known leads (one search each)
         if: env.LOOKUPS != '0'
         run: MAX_REQUESTS=$LOOKUPS node dist/deep.mjs lookup
+      - name: Fill in missing details (one search each)
+        if: env.DETAILS != '0'
+        run: MAX_REQUESTS=$DETAILS node dist/deep.mjs details
       - name: Find new businesses (every page of results)
         if: env.DEEP != '0'
         run: MAX_REQUESTS=$DEEP node dist/deep.mjs deep

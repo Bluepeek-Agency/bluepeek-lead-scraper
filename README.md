@@ -6,3 +6,5 @@ Scheduled jobs that add Australian small businesses to BluePeek's lead pipeline.
 - **Write personal texts** (every 2 h, 08:30–18:30 AEST): drafts the opening SMS for newly prepared leads. Nothing is sent from here.
 
 `dist/` holds generated bundles; the source lives in a private repository. The only credential is the `SCRAPER_TOKEN` Actions secret.
+
+`details` mode looks up each lead once and saves its rating, review count, hours, services, logo link, social link and review snippets to the private `lead_details` table. New leads get most of these as they are found. Logo links are unchecked (some are dead or show another business) and snippets are for rewording only, never for printing.
