@@ -1,7 +1,7 @@
-name: Daily lead scrape
+name: Lead scrape
 on:
   schedule:
-    - cron: "0 20 * * *"   # 06:00 AEST
+    - cron: "0 */4 * * *"   # every 4 hours, incl. 06:00 AEST
   workflow_dispatch:
     inputs:
       lookups:
@@ -9,7 +9,7 @@ on:
         default: "4000"
       deep:
         description: "Max discovery searches (0 = skip)"
-        default: "12000"
+        default: "30000"
 concurrency: { group: scrape, cancel-in-progress: false }
 permissions: { contents: read }
 jobs:
@@ -19,7 +19,7 @@ jobs:
     env:
       SCRAPER_TOKEN: ${{ secrets.SCRAPER_TOKEN }}
       LOOKUPS: ${{ inputs.lookups || '4000' }}
-      DEEP: ${{ inputs.deep || '12000' }}
+      DEEP: ${{ inputs.deep || '30000' }}
       MAX_MINUTES: "50"
       CONCURRENCY: "8"
     steps:

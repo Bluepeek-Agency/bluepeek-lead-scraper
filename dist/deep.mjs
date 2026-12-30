@@ -4863,7 +4863,11 @@ function cleanSuburb(suburb, address, city) {
 var SUPABASE_URL = "https://jephybyldjxflgovctov.supabase.co";
 var PUBLISHABLE_KEY = "sb_publishable_ioyHefO5w16G_bknnupnpA_we3iG3z2";
 var TOKEN = (process.env.SCRAPER_TOKEN ?? readFileSync(join(homedir(), ".config/bluepeek-lead-scraper/token"), "utf8")).trim();
-var MODE = process.argv[2] === "deep" ? "deep" : "lookup";
+var MODE = process.argv[2];
+if (!["deep", "lookup", "target", "import"].includes(MODE)) {
+  console.error("usage: deep.ts lookup | deep | target <trades|all> <lat,lng> [km] | import <dir>");
+  process.exit(1);
+}
 var MAX_REQUESTS = Number(process.env.MAX_REQUESTS ?? 2e4);
 var MAX_MS = Number(process.env.MAX_MINUTES ?? 100) * 6e4;
 var CONCURRENCY = Number(process.env.CONCURRENCY ?? 8);
@@ -5058,7 +5062,25 @@ async function lookups(runId) {
     log(`lookups ${requests} ${JSON.stringify(outcomes)} | bonus new ${total.inserted}, refused ${refused}, ${((Date.now() - started) / 6e4).toFixed(1)} min`);
   }
 }
-var TRADES = "mechanic,mobile mechanic,smash repairs,car detailing,auto electrician,tyre shop,tiler,plumber,electrician,landscaper,house painter,carpenter,roofer,concreter,fencing contractor,cleaning service,lawn mowing,handyman,pest control,removalist,dog grooming,hairdresser,beauty salon,nail salon,builder,cafe,restaurant,takeaway,bakery,cake maker,caterer,food truck,gym,personal trainer,yoga studio,martial arts,massage,barber,tattoo,eyelash salon,makeup artist,day spa,car wash,towing service,window cleaning,pressure washing,carpet cleaning,air conditioning,solar installer,cabinet maker,flooring,plasterer,bricklayer,excavation,welder,tree service,dog trainer,photographer,upholsterer".split(",");
+var TRADES = "mechanic,mobile mechanic,smash repairs,car detailing,auto electrician,tyre shop,tiler,plumber,electrician,landscaper,house painter,carpenter,roofer,concreter,fencing contractor,cleaning service,lawn mowing,handyman,pest control,removalist,dog grooming,hairdresser,beauty salon,nail salon,builder,cafe,restaurant,takeaway,bakery,cake maker,caterer,food truck,gym,personal trainer,yoga studio,martial arts,massage,barber,tattoo,eyelash salon,makeup artist,day spa,car wash,towing service,window cleaning,pressure washing,carpet cleaning,air conditioning,solar installer,cabinet maker,flooring,plasterer,bricklayer,excavation,welder,tree service,dog trainer,photographer,upholsterer,spray tan,waxing salon,physiotherapist,podiatrist,locksmith,glazier,pool cleaning,demolition,waterproofing,rendering,kitchen renovation,bathroom renovation,gutter cleaning,paving,stonemason,motorcycle repair,caravan repair,truck repair,windscreen repair,pilates studio,boxing gym,computer repair,bookkeeper,signwriter,curtains and blinds,dry cleaner,pet sitter,dog boarding,earthmoving,scaffolding,insulation installer,garden maintenance,bond cleaning,pizza,kebab,coffee van".split(",");
+async function pages(runId, s2) {
+  let q = 0, n = 0, results = 0, dry = 0, ok = true;
+  for (let off = 0; off <= MAX_OFFSET && !spent(); off += 20) {
+    const got = await search(s2.trade, s2.lat, s2.lng, off, 13);
+    q++;
+    if (!got) {
+      ok = off > 0;
+      break;
+    }
+    results += got.length;
+    const fresh = got.filter((p) => !seen.has(p.fid)).length;
+    const added = await ingest(runId, got, s2.trade);
+    n += added;
+    dry = added ? 0 : dry + (fresh < 4 ? 1.5 : 1);
+    if (got.length < 20 || dry >= 3) break;
+  }
+  return { q, n, results, ok };
+}
 async function deep(runId) {
   while (!spent()) {
     const batch = await rpc("scraper_deep_claim", { p_limit: 80 });
@@ -5071,27 +5093,31 @@ async function deep(runId) {
     await Promise.all(Array.from({ length: CONCURRENCY }, async () => {
       while (i < batch.length && !spent()) {
         const s2 = batch[i++];
-        let q = 0, n = 0, results = 0, dry = 0, ok = true;
-        for (let off = 0; off <= MAX_OFFSET && !spent(); off += 20) {
-          const got = await search(s2.trade, s2.lat, s2.lng, off, 13);
-          q++;
-          if (!got) {
-            ok = off > 0;
-            break;
-          }
-          results += got.length;
-          const fresh = got.filter((p) => !seen.has(p.fid)).length;
-          const added = await ingest(runId, got, s2.trade);
-          n += added;
-          dry = added ? 0 : dry + (fresh < 4 ? 1.5 : 1);
-          if (got.length < 20 || dry >= 3) break;
-        }
+        const { q, n, results, ok } = await pages(runId, s2);
         if (ok && q) items.push({ ...s2, requests: q, results, inserted: n });
       }
     }));
     if (items.length) await rpc("scraper_deep_report", { p_run_id: runId, p_items: items });
     log(`deep ${requests} searches, ${total.unique} businesses seen, ${total.inserted} new, refused ${refused}, ${((Date.now() - started) / 6e4).toFixed(1)} min`);
   }
+}
+async function target(runId, trades, lat, lng, km) {
+  const step = 0.08, lngStep = step / Math.cos(lat * Math.PI / 180), n = Math.floor(km / 8.9);
+  const points = [];
+  for (let y = -n; y <= n; y++) for (let x = -n; x <= n; x++) if (Math.hypot(x, y) * 8.9 <= km) points.push([lat + y * step, lng + x * lngStep]);
+  points.sort((a, b) => Math.hypot(a[0] - lat, a[1] - lng) - Math.hypot(b[0] - lat, b[1] - lng));
+  const slices = trades.flatMap((trade) => points.map(([la, ln]) => ({ lat: la, lng: ln, trade })));
+  log(`${trades.length} trades x ${points.length} points`);
+  const found = {};
+  let i = 0;
+  await Promise.all(Array.from({ length: CONCURRENCY }, async () => {
+    while (i < slices.length && !spent()) {
+      const s2 = slices[i++];
+      const { n: n2 } = await pages(runId, s2);
+      found[s2.trade] = (found[s2.trade] ?? 0) + n2;
+    }
+  }));
+  log(`searched ${Math.min(i, slices.length)}/${slices.length}; new leads by trade ${JSON.stringify(found)}`);
 }
 async function importProgress(dir) {
   const lines = (f) => existsSync(join(dir, f)) ? readFileSync(join(dir, f), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
@@ -5113,7 +5139,12 @@ async function main() {
   log(`run ${run_id} ${MODE}: up to ${MAX_REQUESTS} searches, concurrency ${CONCURRENCY}`);
   let status = "ok";
   try {
-    await (MODE === "deep" ? deep(run_id) : lookups(run_id));
+    if (MODE === "target") {
+      const [lat, lng] = (process.argv[4] ?? "").split(",").map(Number), km = Number(process.argv[5] ?? 15);
+      const trades = process.argv[3] === "all" ? TRADES : (process.argv[3] ?? "").split(",").map((t) => t.trim()).filter(Boolean);
+      if (!trades.length || !(lat < -9 && lat > -45 && lng > 112 && lng < 155) || !(km > 0 && km <= 80)) throw new Error("need trades, an Australian lat,lng and a radius up to 80 km");
+      await target(run_id, trades, lat, lng, km);
+    } else await (MODE === "deep" ? deep(run_id) : lookups(run_id));
     if (blocked) status = "blocked";
   } catch (e) {
     status = "failed";
